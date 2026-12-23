@@ -33,6 +33,7 @@
     qualitySelect: document.getElementById("qualitySelect"),
     largeImageSelect: document.getElementById("largeImageSelect"),
     fileNameModeSelect: document.getElementById("fileNameModeSelect"),
+    enhanceModeSelect: document.getElementById("enhanceModeSelect"),
     settingsNote: document.getElementById("settingsNote"),
     queuePanel: document.getElementById("queuePanel"),
     queueCount: document.getElementById("queueCount"),
@@ -93,6 +94,7 @@
     elements.qualitySelect.addEventListener("change", updateSettingsNote);
     elements.largeImageSelect.addEventListener("change", updateSettingsNote);
     elements.fileNameModeSelect.addEventListener("change", updateSettingsNote);
+    elements.enhanceModeSelect.addEventListener("change", updateSettingsNote);
     elements.startButton.addEventListener("click", processPending);
     elements.downloadAllButton.addEventListener("click", downloadAll);
     elements.exportJsonButton.addEventListener("click", downloadBatchJson);
@@ -171,11 +173,29 @@
     if (title) title.textContent = message;
   }
 
+  function getEnhanceMode() {
+    const value = elements.enhanceModeSelect?.value;
+    return value === "clean" || value === "up2" || value === "up4" ? value : "off";
+  }
+
+  function getEnhanceDeviceLimits() {
+    if (window.ImageEnhancer && typeof window.ImageEnhancer.getDeviceLimits === "function") {
+      return window.ImageEnhancer.getDeviceLimits();
+    }
+    const memory = Number(navigator.deviceMemory);
+    const width = Number(window.innerWidth) || Number(screen.width) || 0;
+    const shortEdge = Math.min(Number(screen.width) || 0, Number(screen.height) || 0);
+    if (width >= 1024 && Number.isFinite(memory) && memory >= 8) return { tier: "pc", longEdge: 3840, totalPixels: 8294400 };
+    if ((Number.isFinite(memory) && memory > 0 && memory <= 4) || (shortEdge > 0 && shortEdge < 600)) return { tier: "phone", longEdge: 2560, totalPixels: 3686400 };
+    return { tier: "tablet", longEdge: 3200, totalPixels: 5760000 };
+  }
+
   function updateSettingsNote() {
     const formatValue = elements.outputFormatSelect.value;
     const quality = Math.round(Number(elements.qualitySelect.value) * 100);
     const safeMode = elements.largeImageSelect.value === "safe";
     const fileNameMode = elements.fileNameModeSelect.value;
+    const enhanceMode = getEnhanceMode();
     const formatText = formatValue === "same" ? "入力と同じ形式" : OUTPUT_SPECS[formatValue]?.label || "選択形式";
     const fileNameText = fileNameMode === "preserve"
       ? "元の名前を維持します。ただし保存に使えない文字は安全な文字へ置き換えます。形式変更時は拡張子が変わります。"
@@ -186,7 +206,12 @@
       ? "大きな画像は、復号前に端末別の入力上限を確認し、その範囲でこの端末の安全目安である約" + formatPixels(deviceProfile.pixelBudget) + "まで縮小します。"
       : "元の大きさを優先しますが、約" + formatPixels(MAX_CANVAS_PIXELS) + "または一辺" + MAX_CANVAS_DIMENSION + "pxを超える画像は処理しません。";
     const alphaText = formatValue === "jpeg" ? "透明部分は白になります。" : "";
-    elements.settingsNote.textContent = fileNameText + formatText + "で保存します。JPEGとWebPの画質は" + quality + "です。" + alphaText + "すべての出力でExifなどの付加情報を引き継ぎません。" + sizeText;
+    let enhanceText = "";
+    if (enhanceMode !== "off") {
+      const limits = getEnhanceDeviceLimits();
+      enhanceText = "軽量拡大（非AI）は、AIで細部を再生成する機能ではなく、高品質補間での拡大・軽微なノイズ低減・輪郭のくっきり補正を行う非AI処理です。元画像が極端に小さい場合やピンボケ・強いノイズは復元できません。この端末では長辺" + limits.longEdge + "px・総画素数約" + formatPixels(limits.totalPixels) + "を上限に、縦横比を保って自動調整します（絶対上限は4K）。処理に時間がかかる場合は「しない（標準）」へ戻してください。";
+    }
+    elements.settingsNote.textContent = fileNameText + formatText + "で保存します。JPEGとWebPの画質は" + quality + "です。" + alphaText + "すべての出力でExifなどの付加情報を引き継ぎません。" + sizeText + enhanceText;
   }
 
   function isFileDrag(dataTransfer) {
@@ -402,7 +427,7 @@
       const spec = chooseOutput(item.format.key);
       if (!spec || !outputSupport[spec.key]) throw new Error("選択した形式で保存できないブラウザです");
       const inputSafety = validateInputForDecode(item.metadata);
-      const encoded = await encodeRaster(item.file, spec, inputSafety);
+      const encoded = await encodeRaster(item.file, spec, inputSafety, getEnhanceMode());
       if (state.runId !== runId) return;
       if (!encoded.blob || encoded.blob.type !== spec.type) throw new Error(`${spec.label}形式で正しく保存できませんでした`);
 
@@ -425,7 +450,7 @@
       item.height = encoded.height;
       item.scaled = encoded.scaled;
       item.duration = performance.now() - started;
-      item.warning = mergeWarnings(item.warning, buildOutputWarning(item, spec));
+      item.warning = mergeWarnings(item.warning, buildOutputWarning(item, spec, encoded));
       item.status = "success";
       if (!state.previewId) state.previewId = item.id;
     } catch (error) {
@@ -442,12 +467,15 @@
     return OUTPUT_SPECS[selected === "same" ? sourceKey : selected];
   }
 
-  function buildOutputWarning(item, spec) {
+  function buildOutputWarning(item, spec, encoded) {
     const warnings = [];
     if (item.format.key !== spec.key) warnings.push(`${item.format.label}から${spec.label}へ変換しました`);
     if (spec.key === "jpeg" && item.metadata?.alpha) warnings.push("透明部分を白で合成しました");
     if (item.metadata?.animated) warnings.push("アニメーションは先頭フレームの静止画になりました");
-    if (item.scaled) warnings.push("端末の安全上限に合わせて縮小しました");
+    if (encoded?.enhanceMode && encoded.enhanceMode !== "off") {
+      warnings.push(encoded.enhanceMode === "clean" ? "くっきり補正（非AI）を適用しました" : "軽量拡大（非AI）を適用しました");
+      if (encoded.capped || item.scaled) warnings.push("端末上限または4K上限に合わせてサイズを自動調整しました");
+    } else if (item.scaled) warnings.push("端末の安全上限に合わせて縮小しました");
     if (spec.key === "jpeg" || spec.key === "webp") warnings.push(`画質${Math.round(Number(elements.qualitySelect.value) * 100)}`);
     if (item.metadata?.entries.some((entry) => !entry.sensitive)) warnings.push("色設定などは再生成により変わる場合があります");
     return warnings.join("。 ");
@@ -458,13 +486,13 @@
     return Array.from(new Set(values)).join("。 ");
   }
 
-  async function encodeRaster(file, spec, inputSafety) {
-    const workerResult = await tryWorkerEncode(file, spec, inputSafety);
-    if (workerResult) return workerResult;
-    return encodeOnMain(file, spec, inputSafety);
+  async function encodeRaster(file, spec, inputSafety, enhanceMode) {
+    const workerResult = await tryWorkerEncode(file, spec, inputSafety, enhanceMode);
+    if (workerResult) return { ...workerResult, enhanceMode };
+    return encodeOnMain(file, spec, inputSafety, enhanceMode);
   }
 
-  async function tryWorkerEncode(file, spec, inputSafety) {
+  async function tryWorkerEncode(file, spec, inputSafety, enhanceMode) {
     if (!window.Worker || !window.OffscreenCanvas || !window.createImageBitmap) return null;
     try {
       return await requestWorker({
@@ -477,7 +505,9 @@
         maxFrames: inputSafety.maxFrames,
         maxTotalPixels: inputSafety.maxTotalPixels,
         fillWhite: spec.key === "jpeg",
-        allowScale: elements.largeImageSelect.value === "safe"
+        allowScale: elements.largeImageSelect.value === "safe",
+        enhanceMode,
+        enhanceDeviceLimits: getEnhanceDeviceLimits()
       });
     } catch (error) {
       if (error?.code === "CANCELLED" || error?.code === "WORKER_TIMEOUT") throw error;
@@ -544,7 +574,7 @@
     state.workerRequests.clear();
   }
 
-  async function encodeOnMain(file, spec, inputSafety) {
+  async function encodeOnMain(file, spec, inputSafety, enhanceMode) {
     let source = null;
     let sourceUrl = "";
     let canvas = null;
@@ -565,18 +595,21 @@
       const sourceHeight = source.naturalHeight || source.height;
       if (!sourceWidth || !sourceHeight) throw new Error("画像の大きさを確認できません");
       if (!dimensionsMatchHeader(sourceWidth, sourceHeight, inputSafety)) throw new Error("復号後の画像サイズがヘッダーと一致しません");
-      const target = fitDimensions(
-        sourceWidth,
-        sourceHeight,
-        getPixelLimit(),
-        MAX_CANVAS_DIMENSION,
-        elements.largeImageSelect.value === "safe"
-      );
+      const enhanceActive = Boolean(enhanceMode && enhanceMode !== "off" && window.ImageEnhancer && typeof window.ImageEnhancer.computeEnhanceTarget === "function");
+      const target = enhanceActive
+        ? window.ImageEnhancer.computeEnhanceTarget(sourceWidth, sourceHeight, enhanceMode, getEnhanceDeviceLimits())
+        : fitDimensions(
+          sourceWidth,
+          sourceHeight,
+          getPixelLimit(),
+          MAX_CANVAS_DIMENSION,
+          elements.largeImageSelect.value === "safe"
+        );
       canvas = document.createElement("canvas");
       canvas.width = target.width;
       canvas.height = target.height;
       const context = canvas.getContext("2d", { alpha: spec.key !== "jpeg" });
-      if (!context) throw new Error("この端末では画像処理用の領域を作れません");
+      if (!context) throw new Error("この端末では画像処理用の領域を作れません。ブラウザを再読み込みし、もう一度試してください");
       context.imageSmoothingEnabled = true;
       context.imageSmoothingQuality = "high";
       if (spec.key === "jpeg") {
@@ -584,8 +617,11 @@
         context.fillRect(0, 0, target.width, target.height);
       }
       context.drawImage(source, 0, 0, target.width, target.height);
+      if (enhanceActive && typeof window.ImageEnhancer.enhancePixels === "function") {
+        window.ImageEnhancer.enhancePixels(canvas, { mode: enhanceMode });
+      }
       const blob = await canvasToBlob(canvas, spec.type, Number(elements.qualitySelect.value));
-      return { blob, width: target.width, height: target.height, scaled: target.scaled };
+      return { blob, width: target.width, height: target.height, scaled: target.scaled, upscaled: Boolean(target.upscaled), capped: Boolean(target.capped), enhanceMode };
     } finally {
       if (sourceUrl) URL.revokeObjectURL(sourceUrl);
       if (source && typeof source.close === "function") source.close();
@@ -869,6 +905,7 @@
     elements.qualitySelect.disabled = busy;
     elements.largeImageSelect.disabled = busy;
     elements.fileNameModeSelect.disabled = busy;
+    elements.enhanceModeSelect.disabled = busy;
     elements.fileInput.disabled = busy;
     elements.dropZone.disabled = busy;
 

@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="accessibility.css">
   <script src="metadata.js?v=2.2.2" defer></script>
   <script src="reports.js?v=2.2.0" defer></script>
+  <script src="enhancer.js?v=1.0.0" defer></script>
   <script src="app.js?v=2.2.2" defer></script>
 </head>
 <body>
@@ -115,6 +116,16 @@
             <option value="clean" selected>元の名前に-cleanを付ける</option>
             <option value="preserve">元の名前を維持</option>
             <option value="anonymous">匿名化して連番にする</option>
+          </select>
+        </label>
+
+        <label class="field-label" for="enhanceModeSelect">
+          <span>軽量拡大（非AI）</span>
+          <select id="enhanceModeSelect">
+            <option value="off" selected>しない（標準）</option>
+            <option value="clean">くっきり補正（元サイズ）</option>
+            <option value="up2">2倍 軽量拡大（非AI）</option>
+            <option value="up4">4倍 軽量拡大（非AI・PC向け）</option>
           </select>
         </label>
       </div>
