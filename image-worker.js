@@ -1,6 +1,8 @@
 "use strict";
 
-importScripts("metadata.js?v=2.2.1");
+// index.html と同じ metadata.js?v=2.2.2 に合わせる（以前の v=2.2.1 表記ズレを解消し、同一版を使う）。
+importScripts("metadata.js?v=2.2.2");
+importScripts("enhancer.js?v=1.0.0");
 
 const MAX_WORKER_PIXELS = 32_000_000;
 const MAX_WORKER_DIMENSION = 8192;
@@ -68,8 +70,15 @@ self.addEventListener("message", async (event) => {
     const header = await inspectInput(data.file, maxDecodePixels, maxDimension, maxFrames, maxTotalPixels);
     bitmap = await createImageBitmap(data.file, { imageOrientation: "from-image" });
     if (!dimensionsMatchHeader(bitmap, header)) throw new Error("復号後の画像サイズがヘッダーと一致しません");
-    const target = fitDimensions(bitmap.width, bitmap.height, maxPixels, maxDimension);
-    if (!data.allowScale && target.scaled) throw new Error("image exceeds processing limit");
+    const enhanceMode = data.enhanceMode === "clean" || data.enhanceMode === "up2" || data.enhanceMode === "up4" ? data.enhanceMode : null;
+    let target;
+    if (enhanceMode && typeof self.ImageEnhancer !== "undefined" && typeof self.ImageEnhancer.computeEnhanceTarget === "function") {
+      // 軽量拡大（非AI）: 端末別上限と4K絶対上限を尊重して目標サイズを決める。
+      target = self.ImageEnhancer.computeEnhanceTarget(bitmap.width, bitmap.height, enhanceMode, data.enhanceDeviceLimits);
+    } else {
+      target = fitDimensions(bitmap.width, bitmap.height, maxPixels, maxDimension);
+      if (!data.allowScale && target.scaled) throw new Error("image exceeds processing limit");
+    }
     canvas = new OffscreenCanvas(target.width, target.height);
     const context = canvas.getContext("2d", { alpha: !data.fillWhite });
     if (!context) throw new Error("canvas unavailable");
@@ -80,11 +89,14 @@ self.addEventListener("message", async (event) => {
       context.fillRect(0, 0, target.width, target.height);
     }
     context.drawImage(bitmap, 0, 0, target.width, target.height);
+    if (enhanceMode && typeof self.ImageEnhancer !== "undefined" && typeof self.ImageEnhancer.enhancePixels === "function") {
+      self.ImageEnhancer.enhancePixels(canvas, { mode: enhanceMode });
+    }
     const qualityValue = Number(data.quality);
     const quality = Number.isFinite(qualityValue) ? Math.min(1, Math.max(0, qualityValue)) : 0.92;
     const blob = await canvas.convertToBlob({ type: data.outputType, quality });
     if (!blob || blob.type !== data.outputType) throw new Error("output format unavailable");
-    self.postMessage({ id: data.id, ok: true, blob, width: target.width, height: target.height, scaled: target.scaled });
+    self.postMessage({ id: data.id, ok: true, blob, width: target.width, height: target.height, scaled: target.scaled, upscaled: Boolean(target.upscaled), capped: Boolean(target.capped) });
   } catch (error) {
     self.postMessage({ id: data.id, ok: false, code: "WORKER_ERROR", error: String(error?.message || error || "処理できませんでした") });
   } finally {
