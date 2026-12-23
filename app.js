@@ -209,9 +209,11 @@
     let enhanceText = "";
     if (enhanceMode !== "off") {
       const limits = getEnhanceDeviceLimits();
-      enhanceText = "軽量拡大（非AI）は、AIで細部を再生成する機能ではなく、高品質補間での拡大・軽微なノイズ低減・輪郭のくっきり補正を行う非AI処理です。元画像が極端に小さい場合やピンボケ・強いノイズは復元できません。この端末では長辺" + limits.longEdge + "px・総画素数約" + formatPixels(limits.totalPixels) + "を上限に、縦横比を保って自動調整します（絶対上限は4K）。処理に時間がかかる場合は「しない（標準）」へ戻してください。";
+      enhanceText = "軽量拡大（非AI）は、AIで細部を再生成する機能ではなく、高品質補間での拡大・軽微なノイズ低減・輪郭のくっきり補正を行う非AI処理です。元画像が極端に小さい場合やピンボケ・強いノイズは復元できません。適用上限はこの端末で長辺" + limits.longEdge + "px・総画素数約" + formatPixels(limits.totalPixels) + "（最大4K）で、縦横比を保って自動調整します。";
+      if (!safeMode) enhanceText += "元の大きさを優先していても、軽量拡大（非AI）の有効時は安全のため上記上限（最大4K）に自動調整します。";
     }
-    elements.settingsNote.textContent = fileNameText + formatText + "で保存します。JPEGとWebPの画質は" + quality + "です。" + alphaText + "すべての出力でExifなどの付加情報を引き継ぎません。" + sizeText + enhanceText;
+    // off のときは従来文言（sizeText）をそのまま使い、非offでは上限表示が重複しないよう enhanceText に置き換える。
+    elements.settingsNote.textContent = fileNameText + formatText + "で保存します。JPEGとWebPの画質は" + quality + "です。" + alphaText + "すべての出力でExifなどの付加情報を引き継ぎません。" + (enhanceMode === "off" ? sizeText : enhanceText);
   }
 
   function isFileDrag(dataTransfer) {

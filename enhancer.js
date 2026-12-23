@@ -99,41 +99,51 @@
     };
   }
 
-  // 分離可能なボックスぼかし（3x3相当）。Edge ではなく効率のため水平・垂直の 2 パス。
-  function boxBlur(plane, w, h) {
-    if (w <= 0 || h <= 0) return plane;
-    const temp = new Float32Array(w * h);
-    const radius = 1;
-    for (let y = 0; y < h; y += 1) {
-      const row = y * w;
-      for (let x = 0; x < w; x += 1) {
-        let sum = 0;
-        let count = 0;
-        for (let k = -radius; k <= radius; k += 1) {
-          const xx = x + k;
-          if (xx >= 0 && xx < w) {
-            sum += plane[row + xx];
-            count += 1;
-          }
+  // 1チャンネル分の水平ぼかし（3画素平均）を out へ書く。範囲外は数えない（従来どおり）。
+  function fillBlurredRow(data, width, y, channel, out) {
+    const base = y * width * 4 + channel;
+    for (let x = 0; x < width; x += 1) {
+      let sum = 0;
+      let count = 0;
+      for (let k = -1; k <= 1; k += 1) {
+        const xx = x + k;
+        if (xx >= 0 && xx < width) {
+          sum += data[base + xx * 4];
+          count += 1;
         }
-        temp[row + x] = sum / count;
       }
+      out[x] = sum / count;
     }
-    for (let y = 0; y < h; y += 1) {
-      for (let x = 0; x < w; x += 1) {
-        let sum = 0;
-        let count = 0;
-        for (let k = -radius; k <= radius; k += 1) {
-          const yy = y + k;
-          if (yy >= 0 && yy < h) {
-            sum += temp[yy * w + x];
-            count += 1;
-          }
-        }
-        plane[y * w + x] = sum / count;
+  }
+
+  // 3x3ボックスぼかしを1チャンネルずつ行単位で流し、ぼかした行を visitRow へ渡す。
+  // 全チャンネル分のFloat32平面は持たず、行バッファ（幅×4byte）を使い回す。
+  // 行バッファは対象チャンネルの元画素から先に計算するため、処理済みの行を
+  // 書き換えても後続行のぼかし結果には影響しない。
+  function streamBlurredRows(data, width, height, channel, rows, blurredRow, visitRow) {
+    let rowPrev = rows[0];
+    let rowCurr = rows[1];
+    let rowNext = rows[2];
+    fillBlurredRow(data, width, 0, channel, rowCurr);
+    if (height > 1) fillBlurredRow(data, width, 1, channel, rowNext);
+    for (let y = 0; y < height; y += 1) {
+      const hasPrev = y > 0;
+      const hasNext = y < height - 1;
+      const count = 1 + (hasPrev ? 1 : 0) + (hasNext ? 1 : 0);
+      for (let x = 0; x < width; x += 1) {
+        let sum = rowCurr[x];
+        if (hasPrev) sum += rowPrev[x];
+        if (hasNext) sum += rowNext[x];
+        blurredRow[x] = sum / count;
       }
+      visitRow(y, blurredRow);
+      // 行バッファをずらし、次に必要な行だけを計算する。
+      const spare = rowPrev;
+      rowPrev = rowCurr;
+      rowCurr = rowNext;
+      rowNext = spare;
+      if (y + 2 < height) fillBlurredRow(data, width, y + 2, channel, rowNext);
     }
-    return plane;
   }
 
   // 非AI処理: 軽微なエッジ保存ノイズ低減 + 適応アンシャープマスク。
@@ -152,18 +162,6 @@
       const pixels = width * height;
       if (!pixels) return canvas;
 
-      const blurR = new Float32Array(pixels);
-      const blurG = new Float32Array(pixels);
-      const blurB = new Float32Array(pixels);
-      for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-        blurR[p] = data[i];
-        blurG[p] = data[i + 1];
-        blurB[p] = data[i + 2];
-      }
-      boxBlur(blurR, width, height);
-      boxBlur(blurG, width, height);
-      boxBlur(blurB, width, height);
-
       // 平坦な領域だけぼかし方向へ寄せて軽いノイズを低減（エッジは残す）。
       const NR_STRENGTH = 0.5;
       const NR_FLAT = 10;
@@ -171,31 +169,39 @@
       const US_AMOUNT = 0.6;
       const US_THRESHOLD = 6;
 
-      for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-        let r = data[i];
-        let g = data[i + 1];
-        let b = data[i + 2];
-        const br = blurR[p];
-        const bg = blurG[p];
-        const bb = blurB[p];
+      // ピークメモリ削減: ぼかし平面を全チャンネル分保持せず、行バッファを使い回す。
+      // 保持するのは平坦判定の Uint8Array 1枚（1画素1byte）だけ。
+      // 変更前: Float32Array 4枚（ぼかし3枚＋作業用1枚）＋ImageDataで4K時 約166MB。
+      // 変更後: 平坦判定1枚＋行バッファ＋ImageDataで4K時 約42MB。
+      // ぼかしは平坦判定と適用で2回計算するが、計算結果は変更前と同一に保つ。
+      const flat = new Uint8Array(pixels).fill(1);
+      const rows = [new Float32Array(width), new Float32Array(width), new Float32Array(width), new Float32Array(width)];
+      const blurredRow = rows[3];
 
-        const flat = Math.abs(r - br) < NR_FLAT && Math.abs(g - bg) < NR_FLAT && Math.abs(b - bb) < NR_FLAT;
-        if (flat) {
-          r += NR_STRENGTH * (br - r);
-          g += NR_STRENGTH * (bg - g);
-          b += NR_STRENGTH * (bb - b);
-        }
+      for (let channel = 0; channel < 3; channel += 1) {
+        streamBlurredRows(data, width, height, channel, rows, blurredRow, (y, blurred) => {
+          const rowBase = y * width;
+          for (let x = 0; x < width; x += 1) {
+            const p = rowBase + x;
+            if (flat[p] && Math.abs(data[p * 4 + channel] - blurred[x]) >= NR_FLAT) flat[p] = 0;
+          }
+        });
+      }
 
-        const ur = r - br;
-        const ug = g - bg;
-        const ub = b - bb;
-        if (Math.abs(ur) > US_THRESHOLD) r += US_AMOUNT * ur;
-        if (Math.abs(ug) > US_THRESHOLD) g += US_AMOUNT * ug;
-        if (Math.abs(ub) > US_THRESHOLD) b += US_AMOUNT * ub;
-
-        data[i] = clampNumber(r, 0, 255);
-        data[i + 1] = clampNumber(g, 0, 255);
-        data[i + 2] = clampNumber(b, 0, 255);
+      for (let channel = 0; channel < 3; channel += 1) {
+        streamBlurredRows(data, width, height, channel, rows, blurredRow, (y, blurred) => {
+          const rowBase = y * width;
+          for (let x = 0; x < width; x += 1) {
+            const p = rowBase + x;
+            const i = p * 4 + channel;
+            let value = data[i];
+            const blurValue = blurred[x];
+            if (flat[p]) value += NR_STRENGTH * (blurValue - value);
+            const diff = value - blurValue;
+            if (Math.abs(diff) > US_THRESHOLD) value += US_AMOUNT * diff;
+            data[i] = clampNumber(value, 0, 255);
+          }
+        });
       }
       ctx.putImageData(imageData, 0, 0);
       return canvas;

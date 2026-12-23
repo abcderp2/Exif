@@ -69,3 +69,83 @@ test("off mode does not upscale", () => {
   assert.equal(target.height, 480);
   assert.equal(target.upscaled, false);
 });
+
+function makeCanvas(width, height, values) {
+  const data = new Uint8ClampedArray(values);
+  const canvas = {
+    width,
+    height,
+    getContext() {
+      return {
+        getImageData: () => ({ data, width, height }),
+        putImageData: () => {}
+      };
+    }
+  };
+  return { canvas, data };
+}
+
+function grayPixels(width, height, valueAt, alphaAt) {
+  const values = [];
+  for (let p = 0; p < width * height; p += 1) {
+    const v = valueAt(p);
+    values.push(v, v, v, alphaAt ? alphaAt(p) : 255);
+  }
+  return values;
+}
+
+test("enhancePixels keeps uniform image and alpha channel unchanged", () => {
+  const alphas = [0, 128, 255, 64];
+  const { canvas, data } = makeCanvas(2, 2, grayPixels(2, 2, () => 100, (p) => alphas[p]));
+  const result = Enhancer.enhancePixels(canvas, { mode: "clean" });
+  assert.equal(result, canvas);
+  assert.equal(canvas.width, 2);
+  assert.equal(canvas.height, 2);
+  for (let p = 0; p < 4; p += 1) {
+    assert.equal(data[p * 4], 100);
+    assert.equal(data[p * 4 + 3], alphas[p]);
+  }
+});
+
+test("enhancePixels reduces small noise in flat area but keeps alpha", () => {
+  const center = 12;
+  const { canvas, data } = makeCanvas(5, 5, grayPixels(5, 5, (p) => (p === center ? 106 : 100), () => 77));
+  Enhancer.enhancePixels(canvas, { mode: "up2" });
+  assert.ok(data[center * 4] < 106);
+  assert.ok(data[center * 4] > 100);
+  assert.equal(data[center * 4 + 3], 77);
+});
+
+test("enhancePixels increases contrast at a soft edge", () => {
+  const values = [100, 100, 100, 160, 160, 160];
+  const { canvas, data } = makeCanvas(6, 1, grayPixels(6, 1, (p) => values[p]));
+  Enhancer.enhancePixels(canvas, { mode: "clean" });
+  assert.ok(data[2 * 4] < 100);
+  assert.ok(data[3 * 4] > 160);
+});
+
+test("enhancePixels handles 1x1 and single-row/column images", () => {
+  const single = makeCanvas(1, 1, [10, 200, 30, 77]);
+  Enhancer.enhancePixels(single.canvas, { mode: "up4" });
+  assert.deepEqual(Array.from(single.data), [10, 200, 30, 77]);
+
+  const column = makeCanvas(1, 4, grayPixels(1, 4, (p) => 50 + p * 10));
+  Enhancer.enhancePixels(column.canvas, { mode: "clean" });
+  assert.equal(column.data.length, 16);
+
+  const row = makeCanvas(4, 1, grayPixels(4, 1, (p) => 50 + p * 10));
+  Enhancer.enhancePixels(row.canvas, { mode: "clean" });
+  assert.equal(row.data.length, 16);
+});
+
+test("enhancePixels ignores off/invalid modes and null canvas", () => {
+  const canvas = {
+    width: 1,
+    height: 1,
+    getContext() { throw new Error("must not be called"); }
+  };
+  assert.equal(Enhancer.enhancePixels(canvas, { mode: "off" }), canvas);
+  assert.equal(Enhancer.enhancePixels(canvas, { mode: "up9" }), canvas);
+  assert.equal(Enhancer.enhancePixels(canvas), canvas);
+  assert.equal(Enhancer.enhancePixels(null, { mode: "clean" }), null);
+});
